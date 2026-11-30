@@ -1,14 +1,9 @@
+import { YoutubeTranscript } from 'youtube-transcript'
+import yts from 'yt-search'
 import type { Clip } from '@/types'
 
 const searchCache = new Map<string, { clips: Clip[]; ts: number }>()
 const CACHE_TTL_MS = 10 * 60 * 1000 // 10 minutes
-
-interface CandidateVideo {
-  videoId: string
-  title: string
-  seconds: number
-  author?: { name: string }
-}
 
 function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -33,203 +28,30 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   ])
 }
 
-async function searchViaYouTubeApi(query: string, apiKey: string): Promise<CandidateVideo[]> {
-  const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoCaption=closedCaption&maxResults=8&q=${encodeURIComponent(query)}&key=${encodeURIComponent(apiKey)}`
-  const res = await withTimeout(fetch(url), 5_000)
-  if (!res.ok) throw new Error(`YouTube API ${res.status}`)
-  const data = await res.json()
-  return (data.items || [])
-    .filter((item: any) => item?.id?.videoId)
-    .map((item: any) => ({
-      videoId: item.id.videoId,
-      title: item.snippet?.title ?? 'Untitled',
-      seconds: 0,
-      author: { name: item.snippet?.channelTitle ?? 'Unknown' },
-    }))
-}
-
-async function searchViaInnerTube(query: string): Promise<CandidateVideo[]> {
-  const res = await withTimeout(
-    fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-      },
-      body: JSON.stringify({
-        context: {
-          client: {
-            clientName: 'WEB',
-            clientVersion: '2.20240401.05.00',
-            hl: 'en',
-            gl: 'US',
-          },
-        },
-        query,
-      }),
-    }),
-    6_000
-  )
-  if (!res.ok) throw new Error(`InnerTube search ${res.status}`)
-  const data = await res.json()
-
-  const videos: CandidateVideo[] = []
-  const sections =
-    data?.contents?.twoColumnSearchResultsRenderer?.primaryContents
-      ?.sectionListRenderer?.contents ?? []
-
-  for (const section of sections) {
-    const items = section?.itemSectionRenderer?.contents ?? []
-    for (const item of items) {
-      const vr = item?.videoRenderer
-      if (!vr?.videoId) continue
-      const title =
-        vr.title?.runs?.map((r: any) => r.text).join('') ?? 'Untitled'
-      const authorName =
-        vr.ownerText?.runs?.[0]?.text ?? 'Unknown'
-      videos.push({
-        videoId: vr.videoId,
-        title,
-        seconds: 0,
-        author: { name: authorName },
-      })
-      if (videos.length >= 8) return videos
-    }
-  }
-  return videos
-}
-
-async function findCandidateVideos(query: string): Promise<CandidateVideo[]> {
-  const apiKey = process.env.YOUTUBE_API_KEY
-  if (apiKey) {
-    try {
-      const apiVideos = await searchViaYouTubeApi(query, apiKey)
-      if (apiVideos.length > 0) return apiVideos
-    } catch (err) {
-      console.warn('[youtube] YouTube Data API failed, falling back:', err)
-    }
-  }
-
-  try {
-    const { default: yts } = await import('yt-search')
-    const searchResult = await withTimeout(yts(query), 6_000)
-    if (searchResult.videos?.length) {
-      return searchResult.videos.slice(0, 8)
-    }
-  } catch (err) {
-    console.warn('[youtube] yt-search failed, falling back to InnerTube:', err)
-  }
-
-  return searchViaInnerTube(query)
-}
-
-interface TranscriptSeg {
-  text: string
-  offset: number
-  duration: number
-}
-
-async function fetchTranscriptViaInnerTube(
-  videoId: string,
-  lang: string
-): Promise<TranscriptSeg[]> {
-  const playerRes = await withTimeout(
-    fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip',
-      },
-      body: JSON.stringify({
-        context: {
-          client: {
-            clientName: 'ANDROID',
-            clientVersion: '19.09.37',
-            androidSdkVersion: 30,
-            hl: lang,
-          },
-        },
-        videoId,
-      }),
-    }),
-    5_000
-  )
-
-  if (!playerRes.ok) return []
-  const playerData = await playerRes.json()
-  const tracks: any[] =
-    playerData?.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? []
-  if (!tracks.length) return []
-
-  const preferred =
-    tracks.find((t) => t.languageCode === lang) ||
-    tracks.find((t) => t.languageCode?.startsWith(lang)) ||
-    tracks[0]
-
-  if (!preferred?.baseUrl) return []
-
-  const capUrl = `${preferred.baseUrl}&fmt=json3`
-  const capRes = await withTimeout(fetch(capUrl), 4_000)
-  if (!capRes.ok) return []
-  const capData = await capRes.json()
-
-  const events: any[] = capData?.events ?? []
-  const segs: TranscriptSeg[] = []
-
-  for (const ev of events) {
-    if (!ev.segs || typeof ev.tStartMs !== 'number') continue
-    const text = ev.segs
-      .map((s: any) => s.utf8 ?? '')
-      .join('')
-      .replace(/\s+/g, ' ')
-      .trim()
-    if (!text) continue
-    segs.push({
-      text,
-      offset: ev.tStartMs,
-      duration: ev.dDurationMs ?? 3000,
-    })
-  }
-
-  return segs
-}
-
-async function fetchVideoTranscript(
-  videoId: string,
-  lang: string
-): Promise<TranscriptSeg[]> {
-  try {
-    const { YoutubeTranscript } = await import('youtube-transcript')
-    const t = await withTimeout(
-      YoutubeTranscript.fetchTranscript(videoId, { lang }),
-      4_000
-    )
-    if (t?.length) return t
-  } catch {}
-
-  try {
-    const { YoutubeTranscript } = await import('youtube-transcript')
-    const t = await withTimeout(
-      YoutubeTranscript.fetchTranscript(videoId),
-      3_000
-    )
-    if (t?.length) return t
-  } catch {}
-
-  try {
-    return await fetchTranscriptViaInnerTube(videoId, lang)
-  } catch {
-    return []
-  }
-}
-
 async function extractVideoClips(
-  video: CandidateVideo,
+  video: { videoId: string; title: string; seconds: number; author?: { name: string } },
   cleanWord: string,
   wordRegex: RegExp,
   lang: string
 ): Promise<Clip[]> {
-  const transcript = await fetchVideoTranscript(video.videoId, lang)
+  let transcript: { text: string; offset: number; duration: number }[]
+
+  try {
+    transcript = await withTimeout(
+      YoutubeTranscript.fetchTranscript(video.videoId, { lang }),
+      4_000
+    )
+  } catch {
+    try {
+      transcript = await withTimeout(
+        YoutubeTranscript.fetchTranscript(video.videoId),
+        3_000
+      )
+    } catch {
+      return []
+    }
+  }
+
   if (!transcript?.length) return []
 
   const lastOffset = transcript[transcript.length - 1]?.offset ?? 0
@@ -300,7 +122,8 @@ export async function searchClips(
     return cached.clips
   }
 
-  const videos = await findCandidateVideos(cleanWord)
+  const searchResult = await withTimeout(yts(cleanWord), 6_000)
+  const videos = searchResult.videos.slice(0, 8)
   if (!videos.length) return []
 
   const wordRegex = buildWordRegex(word)
