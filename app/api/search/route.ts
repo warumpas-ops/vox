@@ -52,9 +52,15 @@ export async function GET(req: NextRequest) {
     const clips = await searchClips(word, lang)
     return NextResponse.json({ clips, total: clips.length })
   } catch (err) {
-    console.error('[/api/search] error:', err)
+    const detail = err instanceof Error ? err.message : String(err)
+    console.error('[/api/search] error:', detail)
     return NextResponse.json(
-      { clips: [], total: 0, error: 'Search failed — please try again' },
+      {
+        clips: [],
+        total: 0,
+        error: `Search failed (${detail})`,
+        hasKey: Boolean(process.env.YOUTUBE_API_KEY),
+      },
       { status: 500 }
     )
   }
