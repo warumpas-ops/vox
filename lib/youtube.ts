@@ -1,5 +1,3 @@
-import { YoutubeTranscript } from 'youtube-transcript'
-import yts from 'yt-search'
 import type { Clip } from '@/types'
 
 const searchCache = new Map<string, { clips: Clip[]; ts: number }>()
@@ -113,6 +111,7 @@ async function findCandidateVideos(query: string): Promise<CandidateVideo[]> {
   }
 
   try {
+    const { default: yts } = await import('yt-search')
     const searchResult = await withTimeout(yts(query), 6_000)
     if (searchResult.videos?.length) {
       return searchResult.videos.slice(0, 8)
@@ -200,6 +199,7 @@ async function fetchVideoTranscript(
   lang: string
 ): Promise<TranscriptSeg[]> {
   try {
+    const { YoutubeTranscript } = await import('youtube-transcript')
     const t = await withTimeout(
       YoutubeTranscript.fetchTranscript(videoId, { lang }),
       4_000
@@ -208,6 +208,7 @@ async function fetchVideoTranscript(
   } catch {}
 
   try {
+    const { YoutubeTranscript } = await import('youtube-transcript')
     const t = await withTimeout(
       YoutubeTranscript.fetchTranscript(videoId),
       3_000
